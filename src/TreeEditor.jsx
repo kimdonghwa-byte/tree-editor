@@ -1,9 +1,25 @@
-import React, { useMemo, useState } from 'react';
-import { ChevronRight, ChevronDown, FolderTree, Plus, Trash2, Pencil, ArrowRight, FileText } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ChevronRight,
+  ChevronDown,
+  FolderTree,
+  Plus,
+  Trash2,
+  Pencil,
+  ArrowRight,
+  FileText,
+  Download,
+  BarChart3,
+  GripVertical,
+  FilePlus2,
+} from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
+
+const STORAGE_PREFIX = 'cascade-tree-editor-doc-';
+const STORAGE_CURRENT_DOC_KEY = 'cascade-tree-editor-current-doc-id';
 
 const initialTree = {
   id: 'root',
@@ -3805,17 +3821,81 @@ const initialTree = {
   ],
 };
 
-
 function generateId() {
+  if (typeof crypto !== 'undefined' && crypto.randomUUID) {
+    return crypto.randomUUID().slice(0, 8);
+  }
   return Math.random().toString(36).slice(2, 10);
+}
+
+function generateDocumentName() {
+  const now = new Date();
+  const yyyy = now.getFullYear();
+  const mm = String(now.getMonth() + 1).padStart(2, '0');
+  const dd = String(now.getDate()).padStart(2, '0');
+  const hh = String(now.getHours()).padStart(2, '0');
+  const mi = String(now.getMinutes()).padStart(2, '0');
+  return `cascade-tree-${yyyy}${mm}${dd}-${hh}${mi}`;
+}
+
+function createInitialDocument() {
+  return {
+    docId: generateId(),
+    docName: generateDocumentName(),
+    savedAt: new Date().toISOString(),
+    selectedId: 'root',
+    expandedIds: getAllIds(initialTree),
+    tree: initialTree,
+  };
+}
+
+function getStorageKey(docId) {
+  return `${STORAGE_PREFIX}${docId}`;
+}
+
+function getCurrentDocumentFromStorage() {
+  try {
+    const currentDocId = localStorage.getItem(STORAGE_CURRENT_DOC_KEY);
+
+    if (!currentDocId) {
+      const freshDoc = createInitialDocument();
+      localStorage.setItem(STORAGE_CURRENT_DOC_KEY, freshDoc.docId);
+      localStorage.setItem(getStorageKey(freshDoc.docId), JSON.stringify(freshDoc));
+      return freshDoc;
+    }
+
+    const saved = localStorage.getItem(getStorageKey(currentDocId));
+
+    if (!saved) {
+      const freshDoc = createInitialDocument();
+      localStorage.setItem(STORAGE_CURRENT_DOC_KEY, freshDoc.docId);
+      localStorage.setItem(getStorageKey(freshDoc.docId), JSON.stringify(freshDoc));
+      return freshDoc;
+    }
+
+    const parsed = JSON.parse(saved);
+    return {
+      docId: parsed?.docId || currentDocId,
+      docName: parsed?.docName || generateDocumentName(),
+      savedAt: parsed?.savedAt || new Date().toISOString(),
+      selectedId: parsed?.selectedId || 'root',
+      expandedIds: parsed?.expandedIds || getAllIds(parsed?.tree || initialTree),
+      tree: parsed?.tree || initialTree,
+    };
+  } catch (error) {
+    console.error('저장된 문서를 불러오지 못했습니다.', error);
+    return createInitialDocument();
+  }
 }
 
 function findNode(node, targetId) {
   if (node.id === targetId) return node;
+
   for (const child of node.children || []) {
     const found = findNode(child, targetId);
     if (found) return found;
   }
+
   return null;
 }
 
@@ -3823,6 +3903,7 @@ function updateNode(node, targetId, updater) {
   if (node.id === targetId) {
     return updater(node);
   }
+
   return {
     ...node,
     children: (node.children || []).map((child) => updateNode(child, targetId, updater)),
@@ -3842,18 +3923,191 @@ function getAllIds(node) {
   return [node.id, ...(node.children || []).flatMap((child) => getAllIds(child))];
 }
 
-function TreeRow({ node, level, expandedIds, onToggle, onSelect, selectedId }) {
+function getLevelCounts(node) {
+  const counts = {};
+
+  function walk(current, depth = 1) {
+    counts[depth] = (counts[depth] || 0) + 1;
+
+    for (const child of current.children || []) {
+      walk(child, depth + 1);
+    }
+  }
+
+  walk(node, 1);
+  return counts;
+}
+
+function getNodeLevel(node, targetId, depth = 1) {
+  if (node.id === targetId) return depth;
+
+  for (const child of node.children || []) {
+    const found = getNodeLevel(child, targetId, depth + 1);
+    if (found) return found;
+  }
+
+  return null;
+}
+
+function extractNode(node, targetId) {
+  if (!node.children || node.children.length === 0) {
+    return { tree: node, extracted: null };
+  }
+
+  let extracted = null;
+  const nextChildren = [];
+
+  for (const child of node.children) {
+    if (child.id === targetId) {
+      extracted = child;
+      continue;
+    }
+
+    const result = extractNode(child, targetId);
+    if (result.extracted) {
+      extracted = result.extracted;
+    }
+    nextChildren.push(result.tree);
+  }
+
+  return {
+    tree: {
+      ...node,
+      children: nextChildren,
+    },
+    extracted,
+  };
+}
+
+function insertNodeAsChild(node, targetId, movingNode) {
+  if (node.id === targetId) {
+    return {
+      ...node,
+      children: [...(node.children || []), movingNode],
+    };
+  }
+
+  return {
+    ...node,
+    children: (node.children || []).map((child) => insertNodeAsChild(child, targetId, movingNode)),
+  };
+}
+
+function isDescendantOrSelf(node, targetId) {
+  if (node.id === targetId) return true;
+  return (node.children || []).some((child) => isDescendantOrSelf(child, targetId));
+}
+
+function moveNodeToTarget(tree, draggedId, targetId) {
+  if (draggedId === 'root') {
+    return { tree, moved: false, reason: '루트 항목은 이동할 수 없습니다.' };
+  }
+
+  if (draggedId === targetId) {
+    return { tree, moved: false, reason: '같은 항목으로는 이동할 수 없습니다.' };
+  }
+
+  const draggedNode = findNode(tree, draggedId);
+  const targetNode = findNode(tree, targetId);
+
+  if (!draggedNode || !targetNode) {
+    return { tree, moved: false, reason: '이동 대상을 찾지 못했습니다.' };
+  }
+
+  if (isDescendantOrSelf(draggedNode, targetId)) {
+    return { tree, moved: false, reason: '자기 자신 또는 자신의 하위 항목으로는 이동할 수 없습니다.' };
+  }
+
+  const extractedResult = extractNode(tree, draggedId);
+
+  if (!extractedResult.extracted) {
+    return { tree, moved: false, reason: '이동할 항목을 추출하지 못했습니다.' };
+  }
+
+  const movedTree = insertNodeAsChild(extractedResult.tree, targetId, extractedResult.extracted);
+  return { tree: movedTree, moved: true, reason: '' };
+}
+
+function sanitizeFileName(name) {
+  return (name || generateDocumentName())
+    .trim()
+    .replace(/[\\/:*?"<>|]/g, '-')
+    .replace(/\s+/g, '-')
+    .replace(/-+/g, '-');
+}
+
+async function saveJsonWithPicker(data, suggestedName) {
+  const filename = `${sanitizeFileName(suggestedName)}.json`;
+
+  if (typeof window !== 'undefined' && 'showSaveFilePicker' in window) {
+    const handle = await window.showSaveFilePicker({
+      suggestedName: filename,
+      types: [
+        {
+          description: 'JSON Files',
+          accept: {
+            'application/json': ['.json'],
+          },
+        },
+      ],
+    });
+
+    const writable = await handle.createWritable();
+    await writable.write(JSON.stringify(data, null, 2));
+    await writable.close();
+    return { method: 'file-picker', filename: handle.name || filename };
+  }
+
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+  return { method: 'download', filename };
+}
+
+function TreeRow({
+  node,
+  level,
+  expandedIds,
+  onToggle,
+  onSelect,
+  selectedId,
+  draggedId,
+  dragOverId,
+  onDragStart,
+  onDragEnd,
+  onDragOver,
+  onDrop,
+}) {
   const hasChildren = node.children && node.children.length > 0;
   const isExpanded = expandedIds.has(node.id);
   const isSelected = selectedId === node.id;
+  const isDragged = draggedId === node.id;
+  const isDragOver = dragOverId === node.id;
 
   return (
     <div>
       <button
+        draggable={node.id !== 'root'}
+        onDragStart={(e) => onDragStart(e, node.id)}
+        onDragEnd={onDragEnd}
+        onDragOver={(e) => onDragOver(e, node.id)}
+        onDrop={(e) => onDrop(e, node.id)}
         onClick={() => onSelect(node.id)}
-        className={`w-full flex items-center gap-2 rounded-xl px-3 py-2 text-left hover:bg-slate-100 ${isSelected ? 'bg-slate-100 ring-1 ring-slate-300' : ''}`}
+        className={`w-full flex items-center gap-2 rounded-xl px-3 py-2 text-left transition ${
+          isSelected ? 'bg-slate-100 ring-1 ring-slate-300' : 'hover:bg-slate-100'
+        } ${isDragOver ? 'ring-2 ring-blue-400 bg-blue-50' : ''} ${isDragged ? 'opacity-50' : ''}`}
         style={{ paddingLeft: `${level * 16 + 12}px` }}
       >
+        <span className="inline-flex items-center justify-center text-slate-400">
+          <GripVertical className="h-4 w-4" />
+        </span>
+
         {hasChildren ? (
           <span
             onClick={(e) => {
@@ -3869,7 +4123,13 @@ function TreeRow({ node, level, expandedIds, onToggle, onSelect, selectedId }) {
             <ArrowRight className="h-3.5 w-3.5" />
           </span>
         )}
-        {hasChildren ? <FolderTree className="h-4 w-4 text-slate-500" /> : <FileText className="h-4 w-4 text-slate-400" />}
+
+        {hasChildren ? (
+          <FolderTree className="h-4 w-4 text-slate-500" />
+        ) : (
+          <FileText className="h-4 w-4 text-slate-400" />
+        )}
+
         <span className="truncate text-sm">{node.name}</span>
       </button>
 
@@ -3884,6 +4144,12 @@ function TreeRow({ node, level, expandedIds, onToggle, onSelect, selectedId }) {
               onToggle={onToggle}
               onSelect={onSelect}
               selectedId={selectedId}
+              draggedId={draggedId}
+              dragOverId={dragOverId}
+              onDragStart={onDragStart}
+              onDragEnd={onDragEnd}
+              onDragOver={onDragOver}
+              onDrop={onDrop}
             />
           ))}
         </div>
@@ -3893,11 +4159,64 @@ function TreeRow({ node, level, expandedIds, onToggle, onSelect, selectedId }) {
 }
 
 export default function TreeEditorPrototype() {
-  const [tree, setTree] = useState(initialTree);
-  const [selectedId, setSelectedId] = useState('root');
-  const [expandedIds, setExpandedIds] = useState(new Set(getAllIds(initialTree)));
+  const initialDocument = useMemo(() => createInitialDocument(), []);
+
+  const [docId, setDocId] = useState(initialDocument.docId);
+  const [docName, setDocName] = useState(initialDocument.docName);
+  const [tree, setTree] = useState(initialDocument.tree);
+  const [selectedId, setSelectedId] = useState(initialDocument.selectedId);
+  const [expandedIds, setExpandedIds] = useState(new Set(initialDocument.expandedIds));
+  const [saveMessage, setSaveMessage] = useState('');
+  const [autoSaveMessage, setAutoSaveMessage] = useState('');
+  const [draggedId, setDraggedId] = useState(null);
+  const [dragOverId, setDragOverId] = useState(null);
+  const fileInputRef = useRef(null);
 
   const selectedNode = useMemo(() => findNode(tree, selectedId), [tree, selectedId]);
+  const levelCounts = useMemo(() => getLevelCounts(tree), [tree]);
+  const totalNodes = useMemo(
+    () => Object.values(levelCounts).reduce((sum, count) => sum + count, 0),
+    [levelCounts]
+  );
+  const currentLevel = useMemo(() => getNodeLevel(tree, selectedId) || 1, [tree, selectedId]);
+
+  useEffect(() => {
+    if (!selectedNode) {
+      setSelectedId('root');
+    }
+  }, [selectedNode]);
+
+  useEffect(() => {
+    try {
+      const payload = {
+        docId,
+        docName,
+        savedAt: new Date().toISOString(),
+        selectedId,
+        expandedIds: Array.from(expandedIds),
+        tree,
+      };
+
+      localStorage.setItem(STORAGE_CURRENT_DOC_KEY, docId);
+      localStorage.setItem(getStorageKey(docId), JSON.stringify(payload));
+      setAutoSaveMessage('현재 문서가 브라우저에 자동 저장되었습니다.');
+
+      const timer = window.setTimeout(() => {
+        setAutoSaveMessage('');
+      }, 1800);
+
+      return () => window.clearTimeout(timer);
+    } catch (error) {
+      console.error('트리 데이터를 자동 저장하지 못했습니다.', error);
+      setAutoSaveMessage('자동 저장에 실패했습니다.');
+
+      const timer = window.setTimeout(() => {
+        setAutoSaveMessage('');
+      }, 2500);
+
+      return () => window.clearTimeout(timer);
+    }
+  }, [docId, docName, tree, selectedId, expandedIds]);
 
   const toggleExpand = (id) => {
     setExpandedIds((prev) => {
@@ -3910,6 +4229,7 @@ export default function TreeEditorPrototype() {
 
   const addChild = () => {
     const newId = generateId();
+
     setTree((prev) =>
       updateNode(prev, selectedId, (node) => ({
         ...node,
@@ -3919,56 +4239,12 @@ export default function TreeEditorPrototype() {
             id: newId,
             name: '새 항목',
             description: '',
-            children: [
-        {
-          id: generateId(),
-          name: '공정 정보',
-          description: '',
-          children: [],
-        },
-        {
-          id: generateId(),
-          name: '장비',
-          description: '',
-          children: [
-            {
-              id: generateId(),
-              name: '제조장비',
-              description: '',
-              children: [],
-            },
-            {
-              id: generateId(),
-              name: '계측장비',
-              description: '',
-              children: [],
-            },
-            {
-              id: generateId(),
-              name: '기타장비',
-              description: '',
-              children: [],
-            },
-          ],
-        },
-        {
-          id: generateId(),
-          name: '단위공정 핵심관리 요소',
-          description: '',
-          children: [
-            {
-              id: generateId(),
-              name: '설비종합효율(OEE)(%)',
-              description: '',
-              children: [],
-            },
-          ],
-        },
-      ],
+            children: [],
           },
         ],
       }))
     );
+
     setExpandedIds((prev) => new Set([...prev, selectedId]));
     setSelectedId(newId);
   };
@@ -3980,6 +4256,10 @@ export default function TreeEditorPrototype() {
   };
 
   const updateSelectedField = (field, value) => {
+    if (field === 'name' && selectedId === 'root') {
+      setDocName(value.trim() || generateDocumentName());
+    }
+
     setTree((prev) =>
       updateNode(prev, selectedId, (node) => ({
         ...node,
@@ -3988,60 +4268,265 @@ export default function TreeEditorPrototype() {
     );
   };
 
-  const level = useMemo(() => {
-    function walk(node, targetId, depth = 1) {
-      if (node.id === targetId) return depth;
-      for (const child of node.children || []) {
-        const found = walk(child, targetId, depth + 1);
-        if (found) return found;
+  const createNewDocument = () => {
+    const nextDoc = createInitialDocument();
+    setDocId(nextDoc.docId);
+    setDocName(nextDoc.docName);
+    setTree(nextDoc.tree);
+    setSelectedId(nextDoc.selectedId);
+    setExpandedIds(new Set(nextDoc.expandedIds));
+    setDraggedId(null);
+    setDragOverId(null);
+    setAutoSaveMessage('기존 LocalStorage 데이터는 유지한 채 새 문서를 생성했습니다.');
+
+    window.setTimeout(() => {
+      setAutoSaveMessage('');
+    }, 2500);
+  };
+
+  const saveTreeAsJson = async () => {
+    try {
+      const exportData = {
+        docId,
+        docName,
+        savedAt: new Date().toISOString(),
+        summary: {
+          totalNodes,
+          levelCounts,
+        },
+        tree,
+      };
+
+      const result = await saveJsonWithPicker(exportData, docName || tree.name);
+
+      if (result.method === 'file-picker') {
+        setSaveMessage(`저장 위치와 파일 이름을 선택하여 ${result.filename} 파일로 저장했습니다.`);
+      } else {
+        setSaveMessage(`파일 선택 창을 지원하지 않아 다운로드 방식으로 ${result.filename} 파일을 저장했습니다.`);
       }
-      return null;
+    } catch (error) {
+      if (error?.name === 'AbortError') {
+        setSaveMessage('파일 저장이 취소되었습니다.');
+      } else {
+        console.error('파일 저장에 실패했습니다.', error);
+        setSaveMessage('파일 저장 중 오류가 발생했습니다.');
+      }
     }
-    return walk(tree, selectedId) || 1;
-  }, [tree, selectedId]);
+
+    window.setTimeout(() => {
+      setSaveMessage('');
+    }, 3000);
+  };
+
+  const handleDragStart = (event, nodeId) => {
+    setDraggedId(nodeId);
+    event.dataTransfer.setData('text/plain', nodeId);
+    event.dataTransfer.effectAllowed = 'move';
+  };
+
+  const handleDragEnd = () => {
+    setDraggedId(null);
+    setDragOverId(null);
+  };
+
+  const handleDragOver = (event, nodeId) => {
+    event.preventDefault();
+    if (draggedId && draggedId !== nodeId) {
+      setDragOverId(nodeId);
+    }
+  };
+
+  const handleDrop = (event, targetId) => {
+  event.preventDefault();
+  const sourceId = event.dataTransfer.getData('text/plain') || draggedId;
+
+  setDragOverId(null);
+  setDraggedId(null);
+
+  if (!sourceId) return;
+
+  const result = moveNodeToTarget(tree, sourceId, targetId);
+
+  if (!result.moved) {
+    setAutoSaveMessage(result.reason);
+    window.setTimeout(() => setAutoSaveMessage(''), 2500);
+    return;
+  }
+
+  setTree(result.tree);
+  setExpandedIds((prev) => new Set([...prev, targetId, sourceId]));
+  setSelectedId(sourceId);
+  setAutoSaveMessage('선택한 항목과 그 하위 트리를 함께 이동했습니다.');
+  window.setTimeout(() => setAutoSaveMessage(''), 2200);
+};
+
+const handleImportFile = async (event) => {
+  const file = event.target.files?.[0];
+  if (!file) return;
+
+  try {
+    const text = await file.text();
+    const parsed = JSON.parse(text);
+
+    const importedTree = parsed?.tree;
+    const importedDocName = parsed?.docName || file.name.replace(/\.json$/i, '');
+    const importedDocId = parsed?.docId || generateId();
+
+    if (!importedTree || typeof importedTree !== 'object' || !importedTree.id) {
+      setAutoSaveMessage('올바른 트리 JSON 파일이 아닙니다.');
+      window.setTimeout(() => setAutoSaveMessage(''), 2500);
+      event.target.value = '';
+      return;
+    }
+
+    setDocId(importedDocId);
+    setDocName(importedDocName);
+    setTree(importedTree);
+    setSelectedId(importedTree.id || 'root');
+    setExpandedIds(new Set(getAllIds(importedTree)));
+    setDraggedId(null);
+    setDragOverId(null);
+    setSaveMessage('');
+    setAutoSaveMessage('JSON 문서를 불러왔습니다.');
+
+    window.setTimeout(() => {
+      setAutoSaveMessage('');
+    }, 2500);
+  } catch (error) {
+    console.error('파일 불러오기에 실패했습니다.', error);
+    setAutoSaveMessage('JSON 파일을 읽는 중 오류가 발생했습니다.');
+
+    window.setTimeout(() => {
+      setAutoSaveMessage('');
+    }, 2500);
+  } finally {
+    event.target.value = '';
+  }
+};
 
   return (
     <div className="min-h-screen bg-slate-50 p-6">
       <div className="mx-auto max-w-7xl space-y-6">
         <div>
-          <h1 className="text-3xl font-semibold tracking-tight">Cascade Tree Editor Prototype</h1>
+          <h1 className="text-3xl font-semibold tracking-tight">참조모델 수집 시스템</h1>
           <p className="mt-2 text-sm text-slate-600">
-            윈도우 탐색기처럼 왼쪽에는 트리 구조, 오른쪽에는 선택 항목의 이름과 설명을 편집하는 기본 프로토타입입니다.
+            트리 항목을 추가·편집·저장할 수 있고, 드래그 앤 드롭으로 하위 트리 전체를 다른 항목 아래로 이동할 수 있습니다.
           </p>
         </div>
 
+        <Card className="rounded-2xl shadow-sm">
+          <CardContent className="flex flex-col gap-3 p-4 md:flex-row md:items-center md:justify-between">
+            <div>
+              <p className="text-sm text-slate-500">현재 작업 문서</p>
+              <p className="text-base font-semibold text-slate-900">{docName}</p>
+              <p className="text-xs text-slate-500">문서 ID: {docId}</p>
+            </div>
+            <div className="rounded-xl bg-slate-50 px-3 py-2 text-xs text-slate-500">
+              새 문서를 만들면 기존 LocalStorage 문서는 유지되고, 새 문서가 별도로 저장됩니다.
+            </div>
+          </CardContent>
+        </Card>
+
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-[420px_1fr]">
-          <Card className="rounded-2xl shadow-sm">
-            <CardHeader className="pb-3">
-              <div className="flex items-center justify-between gap-3">
-                <CardTitle className="text-lg">트리 구조</CardTitle>
-                <div className="flex gap-2">
-                  <Button size="sm" onClick={addChild} className="rounded-xl">
-                    <Plus className="mr-1 h-4 w-4" /> 하위 추가
-                  </Button>
-                  <Button size="sm" variant="destructive" onClick={deleteSelected} className="rounded-xl">
-                    <Trash2 className="mr-1 h-4 w-4" /> 삭제
-                  </Button>
+          <div className="space-y-6">
+            <Card className="rounded-2xl shadow-sm">
+              <CardHeader className="pb-3">
+                <div className="flex items-center justify-between gap-3">
+                  <CardTitle className="text-lg">트리 구조</CardTitle>
+                  <div className="flex flex-wrap gap-2">
+                    <Button size="sm" onClick={addChild} className="rounded-xl">
+                      <Plus className="mr-1 h-4 w-4" /> 하위 추가
+                    </Button>
+                    <Button size="sm" variant="outline" onClick={saveTreeAsJson} className="rounded-xl">
+                      <Download className="mr-1 h-4 w-4" /> 파일로 저장
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="rounded-xl"
+                      onClick={() => fileInputRef.current?.click()}
+                    >
+                      파일 불러오기
+                    </Button>
+                    <Button size="sm" variant="outline" onClick={createNewDocument} className="rounded-xl">
+                      <FilePlus2 className="mr-1 h-4 w-4" /> 새 문서
+                    </Button>
+                    <Button size="sm" variant="destructive" onClick={deleteSelected} className="rounded-xl">
+                      <Trash2 className="mr-1 h-4 w-4" /> 삭제
+                    </Button>
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept=".json,application/json"
+                      className="hidden"
+                      onChange={handleImportFile}
+                    />
+                  </div>
                 </div>
-              </div>
-            </CardHeader>
-            <CardContent className="space-y-2 max-h-[70vh] overflow-auto">
-              <TreeRow
-                node={tree}
-                level={0}
-                expandedIds={expandedIds}
-                onToggle={toggleExpand}
-                onSelect={setSelectedId}
-                selectedId={selectedId}
-              />
-            </CardContent>
-          </Card>
+                {saveMessage ? <p className="pt-2 text-sm text-emerald-600">{saveMessage}</p> : null}
+                {autoSaveMessage ? <p className="pt-1 text-sm text-blue-600">{autoSaveMessage}</p> : null}
+              </CardHeader>
+
+              <CardContent className="space-y-2 max-h-[70vh] overflow-auto">
+                <div className="mb-2 rounded-xl bg-slate-50 px-3 py-2 text-xs text-slate-500">
+                  왼쪽 점선 손잡이 아이콘이 있는 항목을 드래그해서 다른 항목 위에 놓으면, 선택한 항목과 그 하위 항목 전체가 함께 이동합니다.
+                </div>
+                <TreeRow
+                  node={tree}
+                  level={0}
+                  expandedIds={expandedIds}
+                  onToggle={toggleExpand}
+                  onSelect={setSelectedId}
+                  selectedId={selectedId}
+                  draggedId={draggedId}
+                  dragOverId={dragOverId}
+                  onDragStart={handleDragStart}
+                  onDragEnd={handleDragEnd}
+                  onDragOver={handleDragOver}
+                  onDrop={handleDrop}
+                />
+              </CardContent>
+            </Card>
+
+            <Card className="rounded-2xl shadow-sm">
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2 text-lg">
+                  <BarChart3 className="h-5 w-5" /> 레벨별 항목 수
+                </CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-3">
+                <div className="rounded-2xl border bg-slate-50 p-4">
+                  <p className="text-sm text-slate-600">전체 항목 수</p>
+                  <p className="mt-1 text-2xl font-semibold text-slate-800">{totalNodes}개</p>
+                </div>
+
+                <div className="space-y-2">
+                  {Object.entries(levelCounts)
+                    .sort((a, b) => Number(a[0]) - Number(b[0]))
+                    .map(([depth, count]) => (
+                      <div
+                        key={depth}
+                        className="flex items-center justify-between rounded-xl border px-4 py-3 text-sm"
+                      >
+                        <span className="font-medium text-slate-700">{depth}차 레벨</span>
+                        <span className="text-slate-900">{count}개</span>
+                      </div>
+                    ))}
+                </div>
+              </CardContent>
+            </Card>
+          </div>
 
           <Card className="rounded-2xl shadow-sm">
             <CardHeader>
               <CardTitle className="text-lg">항목 상세 편집</CardTitle>
             </CardHeader>
+
             <CardContent className="space-y-5">
+              <div className="rounded-xl bg-slate-50 px-3 py-2 text-xs text-slate-500">
+                현재 문서는 수정할 때마다 LocalStorage에 자동 저장됩니다. 파일 저장 버튼을 누르면 저장 위치와 파일 이름을 선택하는 팝업이 열립니다. 브라우저가 해당 기능을 지원하지 않으면 다운로드 방식으로 저장됩니다.
+              </div>
+
               <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                 <div className="space-y-2">
                   <label className="text-sm font-medium">항목 이름</label>
@@ -4052,10 +4537,21 @@ export default function TreeEditorPrototype() {
                     className="rounded-xl"
                   />
                 </div>
+
                 <div className="space-y-2">
                   <label className="text-sm font-medium">현재 레벨</label>
-                  <Input value={`${level}차`} disabled className="rounded-xl bg-slate-100" />
+                  <Input value={`${currentLevel}차`} disabled className="rounded-xl bg-slate-100" />
                 </div>
+              </div>
+
+              <div className="space-y-2">
+                <label className="text-sm font-medium">현재 문서 이름</label>
+                <Input
+                  value={docName}
+                  onChange={(e) => setDocName(e.target.value || generateDocumentName())}
+                  placeholder="저장 파일 기본 이름"
+                  className="rounded-xl"
+                />
               </div>
 
               <div className="space-y-2">
@@ -4073,9 +4569,15 @@ export default function TreeEditorPrototype() {
                   <Pencil className="h-4 w-4" /> 현재 선택 항목 정보
                 </div>
                 <div className="mt-3 space-y-1">
-                  <p><span className="font-medium">ID:</span> {selectedNode?.id}</p>
-                  <p><span className="font-medium">이름:</span> {selectedNode?.name}</p>
-                  <p><span className="font-medium">하위 항목 수:</span> {selectedNode?.children?.length || 0}</p>
+                  <p>
+                    <span className="font-medium">ID:</span> {selectedNode?.id}
+                  </p>
+                  <p>
+                    <span className="font-medium">이름:</span> {selectedNode?.name}
+                  </p>
+                  <p>
+                    <span className="font-medium">하위 항목 수:</span> {selectedNode?.children?.length || 0}
+                  </p>
                 </div>
               </div>
             </CardContent>
